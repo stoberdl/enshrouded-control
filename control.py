@@ -1,0 +1,322 @@
+"""Enshrouded server control for the Ubuntu bot VM.
+
+The bot VM is walled off from this laptop by the "Ubuntu VM: block to host"
+firewall rules. Port 8791 is the one exception, and only this service listens
+there, bound to the VMware NAT address (192.168.1.86) so nothing on the LAN
+or behind playit can reach it.
+
+The bot takes instructions from Discord chat, so this API does only a fixed
+set of things: status, start/stop/restart, update, read the log, and
+read/change whitelisted settings. Group passwords are never returned and
+cannot be changed here. Every request needs the bearer token in ./token.
+
+    GET  /status                 running, pid, RAM, uptime, players
+    POST /start | /stop | /restart
+    POST /update                 stop, SteamCMD update, start (runs in background)
+    GET  /log?lines=N            tail of the newest server log
+    GET  /settings               config with passwords removed
+    POST /settings               JSON patch, e.g. {"slotCount": 8,
+                                 "gameSettingsPreset": "Custom",
+                                 "gameSettings": {"enemyDamageFactor": 0.5}}
+                                 Takes effect on the next restart.
+"""
+
+import json
+import secrets
+import shutil
+import socket
+import subprocess
+import threading
+import time
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+HERE = Path(__file__).resolve().parent
+SERVER_DIR = Path(r"C:\Games\EnshroudedServer")
+EXE = SERVER_DIR / "enshrouded_server.exe"
+CONFIG = SERVER_DIR / "enshrouded_server.json"
+STEAMCMD = Path(r"D:\Games\steamcmd\steamcmd.exe")
+PYTHON = Path(r"D:\Apps\Python312\python.exe")
+BIND = ("192.168.1.86", 8791)
+TOKEN_FILE = HERE / "token"
+AUDIT = HERE / "audit.log"
+QUERY_PORT = 15637
+ADDRESS = "203.0.113.10:15637"
+NO_WINDOW = 0x08000000
+NEW_CONSOLE = 0x00000010
+
+# Settings the bot may change. Everything else in the config (ports, paths,
+# passwords, permissions, bans) stays as it is.
+TOP_LEVEL = {
+    "name": lambda v: isinstance(v, str) and 0 < len(v) <= 64,
+    "slotCount": lambda v: isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= 16,
+    "enableVoiceChat": lambda v: isinstance(v, bool),
+    "enableTextChat": lambda v: isinstance(v, bool),
+    "voiceChatMode": lambda v: v in ("Proximity", "Global"),
+    "gameSettingsPreset": lambda v: v in ("Default", "Relaxed", "Hard", "Survival", "Custom"),
+}
+
+lock = threading.Lock()
+busy = {"what": None}
+started_at = {"t": None}
+
+
+def token() -> str:
+    return TOKEN_FILE.read_text(encoding="utf-8").strip()
+
+
+def audit(msg: str) -> None:
+    with AUDIT.open("a", encoding="utf-8") as f:
+        f.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} {msg}\n")
+
+
+def _tasklist(filt: str) -> list[list[str]]:
+    out = subprocess.run(["tasklist", "/FI", filt, "/FO", "CSV", "/NH"],
+                         capture_output=True, text=True, creationflags=NO_WINDOW).stdout
+    return [line.strip('"').split('","') for line in out.splitlines() if line.startswith('"')]
+
+
+def server_pids() -> list[int]:
+    return [int(r[1]) for r in _tasklist("IMAGENAME eq enshrouded_server.exe")]
+
+
+def ram_mb(pid: int) -> int | None:
+    rows = _tasklist(f"PID eq {pid}")
+    try:
+        return int("".join(c for c in rows[0][4] if c.isdigit())) // 1024
+    except (IndexError, ValueError):
+        return None
+
+
+def players() -> dict | None:
+    """A2S_INFO on the query port: player count and max, or None if no answer."""
+    q = b"\xff\xff\xff\xffTSource Engine Query\x00"
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(2)
+    try:
+        s.sendto(q, ("127.0.0.1", QUERY_PORT))
+        data, _ = s.recvfrom(4096)
+        if data[4:5] == b"A":
+            s.sendto(q + data[5:9], ("127.0.0.1", QUERY_PORT))
+            data, _ = s.recvfrom(4096)
+        i = 6
+        for _ in range(4):  # name, map, folder, game
+            i = data.index(b"\x00", i) + 1
+        return {"players": data[i + 2], "max": data[i + 3]}
+    except (OSError, ValueError, IndexError):
+        return None
+    finally:
+        s.close()
+
+
+def start() -> str:
+    if server_pids():
+        return "already running"
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    si.wShowWindow = 0  # own console, hidden, so stop() can send it Ctrl+C
+    subprocess.Popen([str(EXE)], cwd=SERVER_DIR, creationflags=NEW_CONSOLE, startupinfo=si)
+    started_at["t"] = time.time()
+    for _ in range(60):
+        time.sleep(1)
+        if players() is not None:
+            return "started, accepting players"
+    return "started, still loading" if server_pids() else "failed to start (see /log)"
+
+
+def stop() -> str:
+    """Ctrl+C first so the world saves; force-kill only if it hangs."""
+    pids = server_pids()
+    if not pids:
+        return "not running"
+    for pid in pids:
+        subprocess.run([str(PYTHON), str(HERE / "ctrlc.py"), str(pid)], creationflags=NO_WINDOW, timeout=15)
+    for _ in range(45):
+        time.sleep(1)
+        if not server_pids():
+            started_at["t"] = None
+            return "stopped cleanly"
+    for pid in server_pids():
+        subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, creationflags=NO_WINDOW)
+    started_at["t"] = None
+    return "did not exit after Ctrl+C in 45 s; force-killed"
+
+
+def update() -> None:
+    try:
+        busy["what"] = "updating"
+        audit("update: " + stop())
+        args = [str(STEAMCMD), "+force_install_dir", str(SERVER_DIR), "+login", "anonymous",
+                "+app_update", "2278520", "validate", "+quit"]
+        r = subprocess.run(args, capture_output=True, text=True, creationflags=NO_WINDOW, timeout=1800)
+        if r.returncode == 7:  # SteamCMD updated itself; the real run is the second one
+            r = subprocess.run(args, capture_output=True, text=True, creationflags=NO_WINDOW, timeout=1800)
+        audit(f"update: steamcmd exit {r.returncode}: {r.stdout.strip().splitlines()[-1:]}")
+        audit("update: " + start())
+    except Exception as e:
+        audit(f"update failed: {e!r}")
+    finally:
+        busy["what"] = None
+        lock.release()
+
+
+def public_settings() -> dict:
+    cfg = json.loads(CONFIG.read_text(encoding="utf-8-sig"))
+    for g in cfg.get("userGroups", []):
+        g.pop("password", None)
+    cfg.pop("password", None)
+    return cfg
+
+
+def _same_type(old, new) -> bool:
+    if isinstance(old, bool) or isinstance(new, bool):
+        return isinstance(old, bool) and isinstance(new, bool)
+    if isinstance(old, (int, float)):
+        return isinstance(new, (int, float))
+    return isinstance(new, type(old))
+
+
+def apply_settings(patch: dict) -> tuple[dict, list[str]]:
+    cfg = json.loads(CONFIG.read_text(encoding="utf-8-sig"))
+    changed, errors = {}, []
+    for k, v in patch.items():
+        if k == "gameSettings":
+            if not isinstance(v, dict):
+                errors.append("gameSettings must be an object")
+                continue
+            gs = cfg.setdefault("gameSettings", {})
+            for gk, gv in v.items():
+                old = gs.get(gk)
+                if old is None:
+                    errors.append(f"gameSettings.{gk}: unknown setting")
+                elif not _same_type(old, gv):
+                    errors.append(f"gameSettings.{gk}: expected {type(old).__name__}")
+                elif isinstance(gv, (int, float)) and not isinstance(gv, bool) and not 0 <= gv <= 1e13:
+                    errors.append(f"gameSettings.{gk}: out of range")
+                elif isinstance(gv, str) and not (gv.isalnum() and len(gv) <= 40):
+                    errors.append(f"gameSettings.{gk}: bad value")
+                else:
+                    gs[gk] = gv
+                    changed[f"gameSettings.{gk}"] = gv
+        elif k in TOP_LEVEL:
+            if TOP_LEVEL[k](v):
+                cfg[k] = v
+                changed[k] = v
+            else:
+                errors.append(f"{k}: bad value")
+        else:
+            errors.append(f"{k}: not changeable from the bot")
+    if errors:
+        return {}, errors
+    if changed:
+        shutil.copy2(CONFIG, CONFIG.with_name(f"enshrouded_server.json.bak-{datetime.now():%Y%m%d-%H%M%S}"))
+        CONFIG.write_text(json.dumps(cfg, indent="\t"), encoding="utf-8")
+    return changed, []
+
+
+def log_tail(n: int) -> str:
+    logs = sorted((SERVER_DIR / "logs").glob("*.log"), key=lambda p: p.stat().st_mtime)
+    if not logs:
+        return ""
+    lines = logs[-1].read_text(encoding="utf-8", errors="replace").splitlines()
+    return "\n".join(lines[-max(1, min(n, 300)):])
+
+
+class Handler(BaseHTTPRequestHandler):
+    def reply(self, code: int, body) -> None:
+        text = isinstance(body, str)
+        data = body.encode() if text else json.dumps(body, indent=2).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "text/plain; charset=utf-8" if text else "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def authed(self) -> bool:
+        if secrets.compare_digest(self.headers.get("Authorization", ""), "Bearer " + token()):
+            return True
+        self.reply(401, {"error": "missing or wrong token"})
+        return False
+
+    def do_GET(self):
+        if not self.authed():
+            return
+        url = urlparse(self.path)
+        if url.path == "/status":
+            pids = server_pids()
+            self.reply(200, {
+                "running": bool(pids), "pid": pids[0] if pids else None,
+                "ram_mb": ram_mb(pids[0]) if pids else None,
+                "uptime_min": round((time.time() - started_at["t"]) / 60) if pids and started_at["t"] else None,
+                "query": players() if pids else None, "busy": busy["what"], "address": ADDRESS})
+        elif url.path == "/settings":
+            self.reply(200, public_settings())
+        elif url.path == "/log":
+            try:
+                n = int(parse_qs(url.query).get("lines", ["50"])[0])
+            except ValueError:
+                n = 50
+            self.reply(200, log_tail(n))
+        else:
+            self.reply(404, {"error": "unknown endpoint"})
+
+    def do_POST(self):
+        if not self.authed():
+            return
+        path = urlparse(self.path).path
+        if path not in ("/start", "/stop", "/restart", "/update", "/settings"):
+            return self.reply(404, {"error": "unknown endpoint"})
+        if not lock.acquire(blocking=False):
+            return self.reply(409, {"error": f"busy: {busy['what'] or 'another request'}"})
+        if path == "/update":
+            threading.Thread(target=update, daemon=True).start()  # releases the lock
+            audit("update requested")
+            return self.reply(202, {"result": "update started; poll /status until busy is null"})
+        try:
+            if path == "/settings":
+                n = int(self.headers.get("Content-Length", 0) or 0)
+                try:
+                    patch = json.loads(self.rfile.read(min(n, 65536)) or b"{}")
+                    if not isinstance(patch, dict):
+                        raise ValueError
+                except ValueError:
+                    return self.reply(400, {"error": "body must be a JSON object"})
+                changed, errors = apply_settings(patch)
+                audit(f"settings {patch} -> changed={changed} errors={errors}")
+                return self.reply(400 if errors else 200, {
+                    "changed": changed, "errors": errors,
+                    "note": "nothing written" if errors else "restart the server to apply"})
+            busy["what"] = path[1:]
+            if path == "/start":
+                result = start()
+            elif path == "/stop":
+                result = stop()
+            else:
+                result = f"{stop()}; {start()}"
+            audit(f"{path[1:]}: {result}")
+            self.reply(200, {"result": result})
+        finally:
+            busy["what"] = None
+            lock.release()
+
+    def log_message(self, *args):
+        pass
+
+
+def main() -> None:
+    while True:  # VMnet8 may not be up yet at logon
+        try:
+            server = ThreadingHTTPServer(BIND, Handler)
+            break
+        except OSError:
+            time.sleep(10)
+    if server_pids():
+        started_at["t"] = time.time()
+    audit("control service started")
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
