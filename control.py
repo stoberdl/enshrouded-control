@@ -247,14 +247,15 @@ def keep_gameinfo() -> None:
         time.sleep(30)
 
 
-def game_proxy(path_and_query: str) -> tuple[int, bytes]:
+def game_proxy(path_and_query: str) -> tuple[int, bytes, str]:
+    json_type = "application/json; charset=utf-8"
     try:
         with urllib.request.urlopen(GAMEINFO_URL + path_and_query, timeout=15) as r:
-            return r.status, r.read()
+            return r.status, r.read(), r.headers.get("Content-Type", json_type)
     except urllib.error.HTTPError as e:
-        return e.code, e.read()
+        return e.code, e.read(), json_type
     except OSError:
-        return 503, b'{"error": "gameinfo service not running yet"}'
+        return 503, b'{"error": "gameinfo service not running yet"}', json_type
 
 
 def log_tail(n: int) -> str:
@@ -286,9 +287,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         url = urlparse(self.path)
         if url.path == "/game" or url.path.startswith("/game/"):
-            code, data = game_proxy(self.path[len("/game"):] or "/")
+            code, data, ctype = game_proxy(self.path[len("/game"):] or "/")
             self.send_response(code)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
