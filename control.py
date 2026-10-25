@@ -23,6 +23,9 @@ cannot be changed here. Every request needs the bearer token in ./token.
                                  bases, progress...) from the gameinfo service on
                                  127.0.0.1:8792; GET /game/ lists the paths. Read
                                  gameinfo.py in D:/Games/EnshroudedData for details.
+    GET  /handoff                HANDOFF_bot.md (how to build the bot side), token
+                                 redacted, so the bot's Claude can always read the
+                                 current version.
 """
 
 import json
@@ -290,6 +293,15 @@ class Handler(BaseHTTPRequestHandler):
             code, data, ctype = game_proxy(self.path[len("/game"):] or "/")
             self.send_response(code)
             self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        if url.path == "/handoff":
+            md = (HERE / "HANDOFF_bot.md").read_text(encoding="utf-8")
+            data = md.replace(token(), "<already in your ENSHROUDED_TOKEN>").encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/markdown; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
