@@ -19,6 +19,10 @@ cannot be changed here. Every request needs the bearer token in ./token.
                                  "gameSettingsPreset": "Custom",
                                  "gameSettings": {"enemyDamageFactor": 0.5}}
                                  Takes effect on the next restart.
+    GET  /game/...               read-only world data (recipes, zones, players,
+                                 bases, progress...) from the gameinfo service on
+                                 127.0.0.1:8792; GET /game/ lists the paths. Read
+                                 gameinfo.py in D:/Games/EnshroudedData for details.
 """
 
 import json
@@ -28,6 +32,8 @@ import socket
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -46,6 +52,9 @@ QUERY_PORT = 15637
 ADDRESS = "203.0.113.10:15637"
 NO_WINDOW = 0x08000000
 NEW_CONSOLE = 0x00000010
+GAMEINFO = Path(r"D:\Games\EnshroudedData\gameinfo.py")
+GAMEINFO_PY = Path(r"D:\Games\EnshroudedData\venv\Scripts\pythonw.exe")
+GAMEINFO_URL = "http://127.0.0.1:8792"
 
 # Settings the bot may change. Everything else in the config (ports, paths,
 # passwords, permissions, bans) stays as it is.
@@ -216,6 +225,38 @@ def apply_settings(patch: dict) -> tuple[dict, list[str]]:
     return changed, []
 
 
+def gameinfo_up() -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", 8792), timeout=2):
+            return True
+    except OSError:
+        return False
+
+
+def keep_gameinfo() -> None:
+    """Start the read-only data service and bring it back if it ever exits."""
+    while True:
+        if not gameinfo_up():
+            try:
+                subprocess.Popen([str(GAMEINFO_PY), str(GAMEINFO)], cwd=GAMEINFO.parent,
+                                 creationflags=NO_WINDOW, close_fds=True)
+                audit("gameinfo started")
+            except OSError as e:
+                audit(f"gameinfo start failed: {e}")
+            time.sleep(60)  # it takes a few seconds to load; don't stack copies
+        time.sleep(30)
+
+
+def game_proxy(path_and_query: str) -> tuple[int, bytes]:
+    try:
+        with urllib.request.urlopen(GAMEINFO_URL + path_and_query, timeout=15) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+    except OSError:
+        return 503, b'{"error": "gameinfo service not running yet"}'
+
+
 def log_tail(n: int) -> str:
     logs = sorted((SERVER_DIR / "logs").glob("*.log"), key=lambda p: p.stat().st_mtime)
     if not logs:
@@ -244,6 +285,14 @@ class Handler(BaseHTTPRequestHandler):
         if not self.authed():
             return
         url = urlparse(self.path)
+        if url.path == "/game" or url.path.startswith("/game/"):
+            code, data = game_proxy(self.path[len("/game"):] or "/")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if url.path == "/status":
             pids = server_pids()
             self.reply(200, {
@@ -315,6 +364,7 @@ def main() -> None:
     if server_pids():
         started_at["t"] = time.time()
     audit("control service started")
+    threading.Thread(target=keep_gameinfo, daemon=True).start()
     server.serve_forever()
 
 
