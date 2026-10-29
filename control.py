@@ -26,6 +26,8 @@ cannot be changed here. Every request needs the bearer token in ./token.
     GET  /handoff                HANDOFF_bot.md (how to build the bot side), token
                                  redacted, so the bot's Claude can always read the
                                  current version.
+    GET  /note                   AGENT_NOTE.md: one-way Markdown handoff from this
+                                 PC to the agent on the VM (token redacted).
 """
 
 import json
@@ -152,6 +154,11 @@ def stop() -> str:
             return "stopped cleanly"
     for pid in server_pids():
         subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, creationflags=NO_WINDOW)
+    time.sleep(3)
+    if server_pids():
+        return ("FAILED: the server ignored Ctrl+C and could not be killed. It was probably "
+                "started as administrator; it needs stopping from an admin prompt once, then "
+                "start it again from the bot")
     started_at["t"] = None
     return "did not exit after Ctrl+C in 45 s; force-killed"
 
@@ -159,7 +166,10 @@ def stop() -> str:
 def update() -> None:
     try:
         busy["what"] = "updating"
-        audit("update: " + stop())
+        s = stop()
+        audit("update: " + s)
+        if s.startswith("FAILED"):
+            return
         args = [str(STEAMCMD), "+force_install_dir", str(SERVER_DIR), "+login", "anonymous",
                 "+app_update", "2278520", "validate", "+quit"]
         r = subprocess.run(args, capture_output=True, text=True, creationflags=NO_WINDOW, timeout=1800)
@@ -297,8 +307,11 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(data)
             return
-        if url.path == "/handoff":
-            md = (HERE / "HANDOFF_bot.md").read_text(encoding="utf-8")
+        if url.path in ("/handoff", "/note"):
+            # /note: AGENT_NOTE.md, Markdown handed from this PC to the agent on the VM.
+            # Read-only: nothing over HTTP can write it.
+            f = HERE / ("HANDOFF_bot.md" if url.path == "/handoff" else "AGENT_NOTE.md")
+            md = f.read_text(encoding="utf-8") if f.exists() else "(no note yet)\n"
             data = md.replace(token(), "<already in your ENSHROUDED_TOKEN>").encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/markdown; charset=utf-8")
@@ -356,7 +369,8 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/stop":
                 result = stop()
             else:
-                result = f"{stop()}; {start()}"
+                s = stop()
+                result = s if s.startswith("FAILED") else f"{s}; {start()}"
             audit(f"{path[1:]}: {result}")
             self.reply(200, {"result": result})
         finally:
