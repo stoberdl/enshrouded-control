@@ -31,8 +31,10 @@ cannot be changed here. Every request needs the bearer token in ./token.
 """
 
 import json
+import os
 import secrets
 import shutil
+import signal
 import socket
 import subprocess
 import threading
@@ -52,14 +54,26 @@ STEAMCMD = Path(r"D:\Games\steamcmd\steamcmd.exe")
 PYTHON = Path(r"D:\Apps\Python312\python.exe")
 BIND = ("192.168.1.86", 8791)
 TOKEN_FILE = HERE / "token"
+IS_WIN = os.name == "nt"
 AUDIT = HERE / "audit.log"
 QUERY_PORT = 15637
 ADDRESS = "203.0.113.10:15637"
-NO_WINDOW = 0x08000000
-NEW_CONSOLE = 0x00000010
+NO_WINDOW = 0x08000000 if IS_WIN else 0
+NEW_CONSOLE = 0x00000010 if IS_WIN else 0
 GAMEINFO = Path(r"D:\Games\EnshroudedData\gameinfo.py")
 GAMEINFO_PY = Path(r"D:\Games\EnshroudedData\venv\Scripts\pythonw.exe")
 GAMEINFO_URL = "http://127.0.0.1:8792"
+if not IS_WIN:
+    SERVER_DIR = Path.home() / "Games" / "EnshroudedServer"
+    EXE = SERVER_DIR / "enshrouded_server.exe"
+    CONFIG = SERVER_DIR / "enshrouded_server.json"
+    STEAMCMD = Path("/mnt/d/Games/steamcmd/steamcmd.exe")  # the Windows build, under Wine
+    TOKEN_FILE = Path.home() / ".config" / "enshrouded" / "control.token"
+    GAMEINFO_PY = Path.home() / ".venvs" / "enshrouded" / "bin" / "python"
+    GAMEINFO = Path("/mnt/d/Games/EnshroudedData/gameinfo.py")
+# The owner stopped the server. On Linux it stays off, whatever the bot asks,
+# until this file exists.
+ENABLED_FLAG = Path.home() / ".config" / "enshrouded" / "server-enabled"
 
 # Settings the bot may change. Everything else in the config (ports, paths,
 # passwords, permissions, bans) stays as it is.
@@ -93,10 +107,26 @@ def _tasklist(filt: str) -> list[list[str]]:
 
 
 def server_pids() -> list[int]:
+    if not IS_WIN:
+        pids = []
+        for d in Path("/proc").iterdir():
+            if d.name.isdigit():
+                try:
+                    # The game itself, not the xvfb-run and wine wrappers around it.
+                    if (d / "comm").read_text().strip().startswith("enshrouded_serv"):
+                        pids.append(int(d.name))
+                except OSError:
+                    pass
+        return pids
     return [int(r[1]) for r in _tasklist("IMAGENAME eq enshrouded_server.exe")]
 
 
 def ram_mb(pid: int) -> int | None:
+    if not IS_WIN:
+        try:
+            return int(Path(f"/proc/{pid}/statm").read_text().split()[1]) * 4096 // 1048576
+        except (OSError, ValueError, IndexError):
+            return None
     rows = _tasklist(f"PID eq {pid}")
     try:
         return int("".join(c for c in rows[0][4] if c.isdigit())) // 1024
@@ -125,9 +155,26 @@ def players() -> dict | None:
         s.close()
 
 
+def wine_env() -> dict:
+    return dict(os.environ, WINEPREFIX=str(Path.home() / ".wine-enshrouded"), WINEARCH="win64",
+                WINEDLLOVERRIDES="iphlpapi=n,b", WINEDEBUG="-all")
+
+
 def start() -> str:
     if server_pids():
         return "already running"
+    if not IS_WIN:
+        if not ENABLED_FLAG.exists():
+            return "the server is switched off by the owner"
+        env = wine_env()
+        subprocess.Popen(["xvfb-run", "-a", "wine", EXE.name], cwd=SERVER_DIR, env=env, start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        started_at["t"] = time.time()
+        for _ in range(90):
+            time.sleep(1)
+            if players() is not None:
+                return "started, accepting players"
+        return "started, still loading" if server_pids() else "failed to start (see /log)"
     si = subprocess.STARTUPINFO()
     si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
     si.wShowWindow = 0  # own console, hidden, so stop() can send it Ctrl+C
@@ -146,14 +193,26 @@ def stop() -> str:
     if not pids:
         return "not running"
     for pid in pids:
-        subprocess.run([str(PYTHON), str(HERE / "ctrlc.py"), str(pid)], creationflags=NO_WINDOW, timeout=15)
+        if IS_WIN:
+            subprocess.run([str(PYTHON), str(HERE / "ctrlc.py"), str(pid)], creationflags=NO_WINDOW, timeout=15)
+        else:
+            try:
+                os.kill(pid, signal.SIGINT)
+            except OSError:
+                pass
     for _ in range(45):
         time.sleep(1)
         if not server_pids():
             started_at["t"] = None
             return "stopped cleanly"
     for pid in server_pids():
-        subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, creationflags=NO_WINDOW)
+        if IS_WIN:
+            subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, creationflags=NO_WINDOW)
+        else:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
     time.sleep(3)
     if server_pids():
         return ("FAILED: the server ignored Ctrl+C and could not be killed. It was probably "
@@ -166,15 +225,20 @@ def stop() -> str:
 def update() -> None:
     try:
         busy["what"] = "updating"
+        if not IS_WIN and not ENABLED_FLAG.exists():
+            audit("update: refused, the server is switched off by the owner")
+            return
         s = stop()
         audit("update: " + s)
         if s.startswith("FAILED"):
             return
-        args = [str(STEAMCMD), "+force_install_dir", str(SERVER_DIR), "+login", "anonymous",
+        args = ([] if IS_WIN else ["wine"]) + [str(STEAMCMD), "+force_install_dir",
+                (str(SERVER_DIR) if IS_WIN else "Z:" + str(SERVER_DIR).replace("/", "\\")), "+login", "anonymous",
                 "+app_update", "2278520", "validate", "+quit"]
-        r = subprocess.run(args, capture_output=True, text=True, creationflags=NO_WINDOW, timeout=1800)
+        kw = {} if IS_WIN else {"env": wine_env()}
+        r = subprocess.run(args, capture_output=True, text=True, creationflags=NO_WINDOW, timeout=1800, **kw)
         if r.returncode == 7:  # SteamCMD updated itself; the real run is the second one
-            r = subprocess.run(args, capture_output=True, text=True, creationflags=NO_WINDOW, timeout=1800)
+            r = subprocess.run(args, capture_output=True, text=True, creationflags=NO_WINDOW, timeout=1800, **kw)
         audit(f"update: steamcmd exit {r.returncode}: {r.stdout.strip().splitlines()[-1:]}")
         audit("update: " + start())
     except Exception as e:
@@ -392,6 +456,8 @@ def main() -> None:
         started_at["t"] = time.time()
     audit("control service started")
     threading.Thread(target=keep_gameinfo, daemon=True).start()
+    if not IS_WIN and ENABLED_FLAG.exists() and not server_pids():
+        threading.Thread(target=lambda: audit("boot: " + start()), daemon=True).start()
     server.serve_forever()
 
 
