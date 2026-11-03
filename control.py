@@ -23,6 +23,8 @@ cannot be changed here. Every request needs the bearer token in ./token.
                                  bases, progress...) from the gameinfo service on
                                  127.0.0.1:8792; GET /game/ lists the paths. Read
                                  gameinfo.py in D:/Games/EnshroudedData for details.
+    GET  /health                 up/down for every apartment app, no addresses or
+                                 secrets (also /game/health); see health.py.
     GET  /handoff                HANDOFF_bot.md (how to build the bot side), token
                                  redacted, so the bot's Claude can always read the
                                  current version.
@@ -363,6 +365,14 @@ class Handler(BaseHTTPRequestHandler):
         if not self.authed():
             return
         url = urlparse(self.path)
+        if url.path in ("/health", "/game/health"):
+            # /game/health too: the bot's "game" op already reaches it, for every chatter, with no bot rebuild.
+            try:
+                import health
+                self.reply(200, health.report(server_pids, ENABLED_FLAG.exists))
+            except Exception as e:
+                self.reply(500, {"error": "health check failed: " + type(e).__name__})
+            return
         if url.path == "/game" or url.path.startswith("/game/"):
             code, data, ctype = game_proxy(self.path[len("/game"):] or "/")
             self.send_response(code)
