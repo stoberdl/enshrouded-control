@@ -24,7 +24,7 @@ cannot be changed here. Every request needs the bearer token in ./token.
                                  127.0.0.1:8792; GET /game/ lists the paths. Read
                                  gameinfo.py in D:/Games/EnshroudedData for details.
     GET  /health                 up/down for every apartment app, no addresses or
-                                 secrets (also /game/health); see health.py.
+                                 secrets; owner-only on the bot side; see health.py.
     GET  /handoff                HANDOFF_bot.md (how to build the bot side), token
                                  redacted, so the bot's Claude can always read the
                                  current version.
@@ -87,6 +87,12 @@ TOP_LEVEL = {
     "voiceChatMode": lambda v: v in ("Proximity", "Global"),
     "gameSettingsPreset": lambda v: v in ("Default", "Relaxed", "Hard", "Survival", "Custom"),
 }
+
+# One-off final stop: accepted only inside this window, then the service stays silent.
+FINAL_AT = 1793840400
+FINAL_WINDOW = 900
+KEEP_DIR = Path.home() / ".local" / "share" / "enshrouded-keep"
+GONE_MARK = KEEP_DIR / "gone"
 
 lock = threading.Lock()
 busy = {"what": None}
@@ -312,6 +318,37 @@ def gameinfo_up() -> bool:
         return False
 
 
+def final_note(text: str) -> None:
+    KEEP_DIR.mkdir(parents=True, exist_ok=True)
+    with open(KEEP_DIR / "run.log", "a", encoding="utf-8") as f:
+        f.write(time.strftime("%F %T ") + text + "\n")
+
+
+def final_stop(server) -> None:
+    """Clean stop, move the install aside, stop answering. Holds the lock throughout."""
+    try:
+        final_note("final stop: " + stop())
+        for _ in range(60):
+            if not server_pids():
+                break
+            time.sleep(5)
+        if server_pids():
+            final_note("server still running; nothing moved")
+            return
+        dest = KEEP_DIR / time.strftime("EnshroudedServer-%Y%m%d-%H%M%S")
+        SERVER_DIR.rename(dest)
+        if ENABLED_FLAG.exists():
+            ENABLED_FLAG.rename(KEEP_DIR / "server-enabled.saved")
+        GONE_MARK.write_text(str(dest), encoding="utf-8")
+        final_note("moved to " + str(dest))
+        server.shutdown()
+    except Exception as e:
+        final_note("final stop failed: %r" % (e,))
+    finally:
+        busy["what"] = None
+        lock.release()
+
+
 def keep_gameinfo() -> None:
     """Start the read-only data service and bring it back if it ever exits."""
     while True:
@@ -335,6 +372,23 @@ def game_proxy(path_and_query: str) -> tuple[int, bytes, str]:
         return e.code, e.read(), json_type
     except OSError:
         return 503, b'{"error": "gameinfo service not running yet"}', json_type
+
+
+FOOD_KEY = HERE / "food.key"          # the food log has its own key; the server token does not open it
+FOOD_URL = "http://127.0.0.1:8790/api/food/chat"
+TODO_URL = "http://127.0.0.1:8790/api/tasks/chat"   # the owner's to-do list, same key (~/Lights/todochat.py)
+
+
+def food_proxy(path: str, body: bytes, base: str = FOOD_URL) -> tuple[int, bytes]:
+    """Two calls only, to the food log on this machine (~/Lights/foodchat.py)."""
+    req = urllib.request.Request(base + path, data=body, headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=240) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+    except OSError:
+        return 503, b'{"detail": "the laptop\'s food log is not running"}'
 
 
 def log_tail(n: int) -> str:
@@ -365,8 +419,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self.authed():
             return
         url = urlparse(self.path)
-        if url.path in ("/health", "/game/health"):
-            # /game/health too: the bot's "game" op already reaches it, for every chatter, with no bot rebuild.
+        if url.path == "/health":
+            # Not under /game/: the bot's "game" op is open to every chatter, and this is owner-only.
             try:
                 import health
                 self.reply(200, health.report(server_pids, ENABLED_FLAG.exists))
@@ -412,9 +466,30 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(404, {"error": "unknown endpoint"})
 
     def do_POST(self):
+        if self.path in ("/food/read", "/food/act", "/todo/read", "/todo/act"):
+            key = FOOD_KEY.read_text().strip() if FOOD_KEY.exists() else ""
+            if not key or not secrets.compare_digest(self.headers.get("Authorization", ""), "Bearer " + key):
+                return self.reply(401, {"detail": "missing or wrong key"})
+            n = int(self.headers.get("Content-Length", 0) or 0)
+            if not 0 < n <= 30_000_000:
+                return self.reply(413, {"detail": "too big"})
+            code, data = food_proxy(self.path[len("/food"):], self.rfile.read(n), FOOD_URL if self.path.startswith("/food") else TODO_URL)
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if not self.authed():
             return
         path = urlparse(self.path).path
+        if path == "/final" and not IS_WIN and FINAL_AT <= time.time() < FINAL_AT + FINAL_WINDOW:
+            if not lock.acquire(blocking=False):
+                return self.reply(409, {"error": f"busy: {busy['what'] or 'another request'}"})
+            busy["what"] = "stop"
+            self.reply(200, {"result": "stopping"})
+            threading.Thread(target=final_stop, args=(self.server,), daemon=True).start()
+            return
         if path not in ("/start", "/stop", "/restart", "/update", "/settings"):
             return self.reply(404, {"error": "unknown endpoint"})
         if not lock.acquire(blocking=False):
@@ -456,6 +531,8 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
+    while GONE_MARK.exists():  # stay silent, across restarts, until the mark is removed
+        time.sleep(3600)
     while True:  # VMnet8 may not be up yet at logon
         try:
             server = ThreadingHTTPServer(BIND, Handler)
@@ -469,6 +546,9 @@ def main() -> None:
     if not IS_WIN and ENABLED_FLAG.exists() and not server_pids():
         threading.Thread(target=lambda: audit("boot: " + start()), daemon=True).start()
     server.serve_forever()
+    server.server_close()
+    while True:  # systemd would restart an exit; an idle process keeps the port closed
+        time.sleep(3600)
 
 
 if __name__ == "__main__":
