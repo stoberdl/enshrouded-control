@@ -1,6 +1,6 @@
 # Enshrouded server control
 
-A small control API for an Enshrouded dedicated server, so a Discord bot can show its status, start, stop and update it, and change settings safely. I build it with Claude.
+A small control API for an Enshrouded dedicated server, so a Discord bot can show its status, start, stop and update it, and change settings safely.
 
 - Uses only Python's standard library.
 - Every call needs a token, and it only listens on a private address.
